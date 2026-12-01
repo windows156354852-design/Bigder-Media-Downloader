@@ -1,0 +1,867 @@
+# -*- coding: utf-8 -*-
+"""
+Bigder影音平台下載器
+- 下載 YouTube 影片（MP4，可選畫質）或只抓音訊（MP3）
+- 錄製直播：可從「現在」開始錄，或「從頭」錄（不需直播開回放，實驗性功能）
+- 預設存到程式所在位置的「下載影片」資料夾
+- 可等待尚未開始的直播，開播後自動開錄
+- 「停止」可隨時中斷；直播錄到一半停止，已錄的部分會存成 MP4
+
+需要：pip install yt-dlp ；並安裝 ffmpeg（合併影音、轉 MP3 用）
+請只下載你有權利下載的內容（自己的影片、創用CC、作者允許等）。
+"""
+import os
+import shutil
+import sys
+import threading
+import queue
+import re
+import subprocess
+import time
+import base64
+import tempfile
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+try:
+    import yt_dlp
+except ImportError:
+    yt_dlp = None
+
+APP_NAME = "Bigder影音平台下載器"
+
+FORMATS = {
+    "影片 MP4（最佳畫質）": {
+        "format": "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+        "merge_output_format": "mp4",
+    },
+    "影片 MP4（最高 1080p）": {
+        "format": "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b",
+        "merge_output_format": "mp4",
+    },
+    "影片 MP4（最高 720p）": {
+        "format": "bv*[height<=720][ext=mp4]+ba[ext=m4a]/bv*[height<=720]+ba/b[height<=720]/b",
+        "merge_output_format": "mp4",
+    },
+    "只要音訊 MP3": {
+        "format": "ba/b",
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": "192",
+        }],
+    },
+}
+
+LIVE_FROM_START = "從頭錄（實驗性）"
+LIVE_FROM_NOW = "從現在開始錄"
+LIVE_MODES = [LIVE_FROM_START, LIVE_FROM_NOW]   # 畫面上的排列順序
+PREVIEW_INTERVAL_MS = 3000   # 預覽畫面更新間隔
+PREVIEW_WIDTH = 480          # 預覽畫面寬度（像素）
+PREVIEW_HINT = "開始錄製後，這裡會顯示目前錄到的畫面"
+DOWNLOAD_FOLDER = "下載影片"  # 程式所在位置底下的預設下載資料夾
+
+
+class StopRequested(Exception):
+    pass
+
+
+# ---- 追蹤 yt-dlp 錄直播時開的 ffmpeg，按「停止」時請它正常收尾存檔 ----
+_ACTIVE = {"procs": [], "flag": None}
+_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+def quit_ffmpeg(proc):
+    """送出 q 讓 ffmpeg 正常結束（檔案可播放）；15 秒內沒結束才強制關掉。"""
+    try:
+        proc.stdin.write(b"q")
+        proc.stdin.flush()
+    except Exception:
+        pass
+
+    def killer():
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    threading.Thread(target=killer, daemon=True).start()
+
+
+def install_ffmpeg_tracker():
+    try:
+        from yt_dlp.downloader import external as ext
+    except Exception:
+        return
+    base = ext.Popen
+    if getattr(base, "_bigder_tracked", False):
+        return
+
+    class TrackedPopen(base):
+        _bigder_tracked = True
+
+        def __init__(self, args, *a, **kw):
+            super().__init__(args, *a, **kw)
+            try:
+                name = os.path.basename(str(args[0])).lower()
+            except Exception:
+                name = ""
+            if "ffmpeg" in name and kw.get("stdin") == subprocess.PIPE:
+                # 最後一個參數就是 ffmpeg 正在寫入的錄影檔（可能帶 file: 前綴）
+                out = str(args[-1])
+                self.out_path = out[5:] if out.startswith("file:") else out
+                _ACTIVE["procs"].append(self)
+                flag = _ACTIVE["flag"]
+                if flag is not None and flag.is_set():
+                    quit_ffmpeg(self)
+
+    ext.Popen = TrackedPopen
+
+
+def ffmpeg_exe():
+    ff = find_ffmpeg()
+    if ff is False:
+        return None
+    if ff:
+        return os.path.join(ff, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    return "ffmpeg"
+
+
+def app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def find_ffmpeg():
+    """先找程式資料夾裡的 ffmpeg.exe，再找系統 PATH。"""
+    local = os.path.join(app_dir(), "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if os.path.isfile(local):
+        return app_dir()
+    if shutil.which("ffmpeg"):
+        return None  # yt-dlp 自己會在 PATH 找到
+    return False
+
+
+class QueueLogger:
+    def __init__(self, q):
+        self.q = q
+
+    def debug(self, msg):
+        if msg.startswith("[debug]"):
+            return
+        self.info(msg)
+
+    def info(self, msg):
+        self.q.put(("log", msg))
+
+    def warning(self, msg):
+        self.q.put(("log", "⚠ " + msg))
+
+    def error(self, msg):
+        self.q.put(("log", "✖ " + msg))
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("680x520")
+        root.minsize(560, 440)
+
+        self.q = queue.Queue()
+        self.worker = None
+        self.stop_flag = threading.Event()
+        self.part_files = set()
+        self.run_id = 0
+        self.out_dir = ""
+        self.last_size_check = 0
+        self.media = {}          # 影片資訊：is_live / duration / start / n_parts
+        self.rec_start = None    # 開始錄製的時間
+        self.part_order = []     # 下載中各段（影像、聲音）的暫存檔順序
+
+        pad = {"padx": 8, "pady": 4}
+        frm = ttk.Frame(root, padding=10)
+        frm.pack(fill="both", expand=True)
+
+        # 網址
+        ttk.Label(frm, text="影片／直播網址：").grid(row=0, column=0, sticky="w", **pad)
+        self.url_var = tk.StringVar()
+        url_entry = ttk.Entry(frm, textvariable=self.url_var)
+        url_entry.grid(row=0, column=1, columnspan=2, sticky="ew", **pad)
+        ttk.Button(frm, text="貼上", command=self.paste_url).grid(row=0, column=3, **pad)
+
+        # 格式
+        ttk.Label(frm, text="格式：").grid(row=1, column=0, sticky="w", **pad)
+        self.fmt_var = tk.StringVar(value=list(FORMATS)[0])
+        ttk.Combobox(frm, textvariable=self.fmt_var, values=list(FORMATS),
+                     state="readonly").grid(row=1, column=1, columnspan=2, sticky="ew", **pad)
+        self.compat_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frm, text="相容性優先（H.264）", variable=self.compat_var).grid(row=1, column=3, sticky="w", **pad)
+
+        # 儲存位置
+        ttk.Label(frm, text="儲存到：").grid(row=2, column=0, sticky="w", **pad)
+        self.default_dir = os.path.join(app_dir(), DOWNLOAD_FOLDER)
+        try:
+            os.makedirs(self.default_dir, exist_ok=True)
+        except OSError:
+            pass
+        self.dir_var = tk.StringVar(value=self.default_dir)
+        ttk.Entry(frm, textvariable=self.dir_var).grid(row=2, column=1, columnspan=2, sticky="ew", **pad)
+        dbtn = ttk.Frame(frm)
+        dbtn.grid(row=2, column=3, **pad)
+        ttk.Button(dbtn, text="選擇…", width=6, command=self.pick_dir).pack(side="left")
+        ttk.Button(dbtn, text="預設", width=5, command=lambda: self.dir_var.set(self.default_dir)).pack(side="left", padx=(4, 0))
+
+        # 直播選項
+        live = ttk.LabelFrame(frm, text="直播選項（一般影片會自動忽略）", padding=6)
+        live.grid(row=3, column=0, columnspan=4, sticky="ew", **pad)
+        self.live_var = tk.StringVar(value=LIVE_FROM_START)   # 預設：從頭錄
+        for i, m in enumerate(LIVE_MODES):
+            ttk.Radiobutton(live, text=m, value=m, variable=self.live_var).grid(row=0, column=i, sticky="w", padx=6)
+        self.wait_var = tk.BooleanVar(value=False)   # 預設不勾（功能保留）
+        ttk.Checkbutton(live, text="直播還沒開始時，等待開播後自動錄",
+                        variable=self.wait_var).grid(row=1, column=0, columnspan=2, sticky="w", padx=6, pady=(4, 0))
+
+        # 按鈕
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=4, sticky="ew", **pad)
+        self.start_btn = ttk.Button(btns, text="開始下載", command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(btns, text="停止", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=8)
+        ttk.Button(btns, text="開啟資料夾", command=self.open_dir).pack(side="left")
+        self.preview_btn = ttk.Button(btns, text="▶ 顯示錄製畫面", command=self.toggle_preview)
+        self.preview_btn.pack(side="right")
+
+        # 進度
+        self.prog = ttk.Progressbar(frm, mode="determinate", maximum=100)
+        self.prog.grid(row=5, column=0, columnspan=4, sticky="ew", **pad)
+        self.status_var = tk.StringVar(value="就緒")
+        info = ttk.Frame(frm)
+        info.grid(row=6, column=0, columnspan=4, sticky="ew", **pad)
+        self.metric_vars = []
+        for i in range(3):
+            box = ttk.Frame(info, padding=(0, 0, 18, 0))
+            box.grid(row=0, column=i, sticky="w")
+            t, v = tk.StringVar(value=""), tk.StringVar(value="")
+            ttk.Label(box, textvariable=t, foreground="gray").pack(anchor="w")
+            ttk.Label(box, textvariable=v, font=("Segoe UI", 13, "bold")).pack(anchor="w")
+            self.metric_vars.append((t, v))
+        ttk.Label(info, textvariable=self.status_var).grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+
+        # 錄製畫面預覽（可收合）
+        self.preview_frame = ttk.LabelFrame(frm, text="錄製畫面（每 3 秒更新・無聲音）", padding=6)
+        self.preview_frame.grid(row=7, column=0, columnspan=4, sticky="ew", **pad)
+        self.preview_img = None
+        self.preview_label = ttk.Label(self.preview_frame, anchor="center", justify="center",
+                                       text=PREVIEW_HINT)
+        self.preview_label.pack(fill="both", expand=True)
+        self.preview_time = tk.StringVar(value="")
+        ttk.Label(self.preview_frame, textvariable=self.preview_time,
+                  foreground="gray").pack(anchor="e")
+        self.preview_frame.grid_remove()
+        self.preview_on = False
+        self.preview_busy = False
+
+        # 紀錄
+        self.log = tk.Text(frm, height=10, wrap="word", state="disabled")
+        self.log.grid(row=8, column=0, columnspan=4, sticky="nsew", **pad)
+        sb = ttk.Scrollbar(frm, command=self.log.yview)
+        sb.grid(row=8, column=4, sticky="ns")
+        self.log["yscrollcommand"] = sb.set
+
+        ttk.Label(frm, text="made by Bigder ・ 請只下載你有權利下載的內容",
+                  foreground="gray").grid(row=9, column=0, columnspan=4, sticky="e", padx=8)
+
+        frm.columnconfigure(1, weight=1)
+        frm.rowconfigure(8, weight=1)
+
+        url_entry.focus_set()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.after(100, self.poll)
+        self.root.after(PREVIEW_INTERVAL_MS, self.preview_tick)
+
+        if yt_dlp is None:
+            self.start_btn["state"] = "disabled"
+            self.write_log("✖ 這個 Python 還沒安裝 yt-dlp：\n  " + sys.executable)
+            if getattr(sys, "frozen", False):
+                self.write_log("  （exe 版請重新執行 build_exe.bat 打包）")
+            elif messagebox.askyesno(APP_NAME, "還沒安裝下載核心 yt-dlp，要現在自動安裝嗎？（約 10~30 秒）"):
+                self.install_ytdlp()
+        else:
+            install_ffmpeg_tracker()
+        self.check_ffmpeg()
+
+    def check_ffmpeg(self):
+        if find_ffmpeg() is False:
+            self.write_log("⚠ 找不到 ffmpeg：高畫質影片無法合併影音、也不能轉 MP3。\n"
+                           "  安裝方式：在命令提示字元執行  winget install Gyan.FFmpeg\n"
+                           "  或把 ffmpeg.exe 放到本程式同一個資料夾。")
+
+    # ---------- 自動安裝 yt-dlp ----------
+    def install_ytdlp(self):
+        self.status_var.set("正在安裝 yt-dlp…")
+        self.prog.config(mode="indeterminate")
+        self.prog.start(15)
+        threading.Thread(target=self._install_worker, daemon=True).start()
+
+    def _install_worker(self):
+        import subprocess
+        import importlib
+        py = sys.executable
+        # pythonw.exe 也能跑 pip，但改用同資料夾的 python.exe 比較穩
+        cand = os.path.join(os.path.dirname(py), "python.exe")
+        if os.name == "nt" and os.path.basename(py).lower() == "pythonw.exe" and os.path.isfile(cand):
+            py = cand
+        flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW：不跳黑色視窗
+        try:
+            r = subprocess.run([py, "-m", "pip", "install", "--upgrade", "yt-dlp"],
+                               capture_output=True, text=True, creationflags=flags)
+            out = (r.stdout or "")[-800:] + (r.stderr or "")[-800:]
+            if r.returncode != 0:
+                self.q.put(("install", (False, out)))
+                return
+            importlib.invalidate_caches()
+            global yt_dlp
+            yt_dlp = importlib.import_module("yt_dlp")
+            install_ffmpeg_tracker()
+            self.q.put(("install", (True, yt_dlp.version.__version__)))
+        except Exception as e:
+            self.q.put(("install", (False, str(e))))
+
+    # ---------- 錄製畫面預覽 ----------
+    def toggle_preview(self):
+        self.preview_on = not self.preview_on
+        if self.preview_on:
+            self.preview_frame.grid()
+            self.preview_btn["text"] = "▼ 隱藏錄製畫面"
+            # 視窗太矮就自動拉高，讓預覽放得下
+            self.root.update_idletasks()
+            w, h = self.root.winfo_width(), self.root.winfo_height()
+            need = self.root.winfo_reqheight()
+            if h < need:
+                self.root.geometry(f"{w}x{need}")
+            self.preview_tick(reschedule=False)
+        else:
+            self.preview_frame.grid_remove()
+            self.preview_btn["text"] = "▶ 顯示錄製畫面"
+
+    def recording_file(self):
+        """找出目前正在寫入的錄影暫存檔。"""
+        # 1. ffmpeg 錄直播：直接用它的輸出檔
+        for p in _ACTIVE["procs"]:
+            path = getattr(p, "out_path", None)
+            if p.poll() is None and path and os.path.isfile(path):
+                return path
+        # 2. 其他情況：找資料夾裡最近有更新、最大的 .part
+        #    注意：Windows 上 os.scandir 給的大小／時間，對「別的程式正在寫入」的檔案
+        #    可能一直停在 0，所以要用 os.stat 重新讀取
+        if not self.out_dir or not os.path.isdir(self.out_dir):
+            return None
+        now = time.time()
+        best, best_size = None, 0
+        try:
+            for e in os.scandir(self.out_dir):
+                if e.name.endswith(".part"):
+                    try:
+                        st = os.stat(e.path)
+                    except OSError:
+                        continue
+                    if now - st.st_mtime < 30 and st.st_size > best_size:
+                        best, best_size = e.path, st.st_size
+        except OSError:
+            return None
+        return best
+
+    def preview_tick(self, reschedule=True):
+        if reschedule:
+            self.root.after(PREVIEW_INTERVAL_MS, self.preview_tick)
+        downloading = self.worker is not None and self.worker.is_alive() and not self.stop_flag.is_set()
+        if not (self.preview_on and downloading) or self.preview_busy:
+            return
+        src = self.recording_file()
+        ff = ffmpeg_exe()
+        if not src or not ff:
+            return
+        self.preview_busy = True
+        threading.Thread(target=self._grab_frame, args=(src, ff, self.run_id), daemon=True).start()
+
+    def _grab_frame(self, src, ff, rid):
+        """從錄影檔最後一小段解出最新一張畫面（PNG）。"""
+        png = None
+        tmpdir = tempfile.gettempdir()
+        tail = os.path.join(tmpdir, "bigder_yt_tail.ts")
+        out = os.path.join(tmpdir, "bigder_yt_preview.png")
+        try:
+            with open(src, "rb") as f:
+                is_ts = f.read(1) == b"\x47"   # MPEG-TS 檔案以 0x47 開頭
+                if is_ts:
+                    size = os.fstat(f.fileno()).st_size
+                    f.seek(max(0, size - 6 * 1024 * 1024))   # 取最後約 6MB（含關鍵影格）
+                    data = f.read()
+            if is_ts:
+                with open(tail, "wb") as t:
+                    t.write(data)
+                inp = ["-i", tail]
+            else:
+                inp = ["-sseof", "-3", "-i", src]   # 其他格式：試著跳到結尾前 3 秒
+            if os.path.exists(out):
+                os.remove(out)
+            cmd = [ff, "-y", "-loglevel", "error", *inp, "-an",
+                   "-vf", f"scale={PREVIEW_WIDTH}:-2", "-update", "1", "-f", "image2", out]
+            subprocess.run(cmd, capture_output=True, timeout=15, creationflags=_NO_WINDOW)
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                with open(out, "rb") as f:
+                    png = f.read()
+        except Exception:
+            png = None
+        self.q.put(("preview", (rid, png)))
+
+    def show_preview(self, rid, png):
+        self.preview_busy = False
+        if rid != self.run_id or not png:
+            return
+        try:
+            img = tk.PhotoImage(data=base64.b64encode(png).decode("ascii"))
+        except tk.TclError:
+            return
+        self.preview_img = img   # 要留住參照，不然圖片會被回收
+        self.preview_label.config(image=img, text="")
+        self.preview_time.set("更新於 " + time.strftime("%H:%M:%S"))
+
+    def clear_preview(self):
+        self.preview_img = None
+        self.preview_label.config(image="", text=PREVIEW_HINT)
+        self.preview_time.set("")
+
+    # ---------- UI 小功能 ----------
+    def paste_url(self):
+        try:
+            self.url_var.set(self.root.clipboard_get().strip())
+        except tk.TclError:
+            pass
+
+    def pick_dir(self):
+        d = filedialog.askdirectory(initialdir=self.dir_var.get())
+        if d:
+            self.dir_var.set(d)
+
+    def open_dir(self):
+        d = self.dir_var.get()
+        if os.path.normcase(os.path.abspath(d)) == os.path.normcase(self.default_dir):
+            os.makedirs(d, exist_ok=True)
+        if os.path.isdir(d):
+            if os.name == "nt":
+                os.startfile(d)
+            else:
+                import subprocess
+                subprocess.Popen(["xdg-open", d])
+
+    def write_log(self, msg):
+        self.log["state"] = "normal"
+        self.log.insert("end", msg + "\n")
+        self.log.see("end")
+        self.log["state"] = "disabled"
+
+    # ---------- 下載 ----------
+    def start(self):
+        url = self.url_var.get().strip()
+        if not url:
+            messagebox.showwarning(APP_NAME, "請先貼上影片或直播網址")
+            return
+        out_dir = self.dir_var.get().strip()
+        if os.path.normcase(os.path.abspath(out_dir)) == os.path.normcase(self.default_dir):
+            try:
+                os.makedirs(out_dir, exist_ok=True)  # 預設資料夾被刪掉時自動重建
+            except OSError:
+                pass
+        if not os.path.isdir(out_dir):
+            messagebox.showwarning(APP_NAME, "儲存資料夾不存在")
+            return
+
+        self.stop_flag = threading.Event()  # 每次下載用新的旗標，避免舊執行緒干擾
+        self.part_files = set()
+        self.run_id += 1
+        self.out_dir = out_dir
+        _ACTIVE["procs"] = []
+        _ACTIVE["flag"] = self.stop_flag
+        self.clear_preview()
+        self.media = {}
+        self.rec_start = None
+        self.part_order = []
+        self.set_metrics()
+        self.prog.config(mode="determinate", value=0)
+        self.start_btn["state"] = "disabled"
+        self.stop_btn["state"] = "normal"
+        self.status_var.set("準備中…")
+        self.write_log(f"— 開始：{url}")
+
+        opts = self.build_opts(out_dir)
+        self.worker = threading.Thread(target=self.run, args=(url, opts, self.run_id, self.stop_flag),
+                                       daemon=True)
+        self.worker.start()
+
+    def build_opts(self, out_dir):
+        opts = {
+            "outtmpl": os.path.join(out_dir, "%(title).150B [%(id)s].%(ext)s"),
+            "noplaylist": True,
+            "logger": QueueLogger(self.q),
+            "postprocessor_hooks": [self.pp_hook],
+            "windowsfilenames": True,
+            "retries": 3,                 # 同一個連結失敗 3 次就重新取得新連結（見 run）
+            # 被拒絕時不要馬上重試：等 3、6、12 秒（有些網站短時間連續要求會被擋）
+            "retry_sleep_functions": {"http": lambda n: min(3 * 2 ** n, 20),
+                                      "fragment": lambda n: min(2 * 2 ** n, 15)},
+            "fragment_retries": 10,
+        }
+        opts.update(FORMATS[self.fmt_var.get()])
+        if self.compat_var.get():
+            # 優先選 H.264 影像＋AAC 聲音：Windows 內建播放器、手機、剪輯軟體都能直接開
+            # （AV1／HEVC 雖然檔案較小，但很多播放器要另外裝擴充元件才能播）
+            opts["format_sort"] = ["vcodec:h264", "res", "fps", "acodec:aac"]
+
+        if self.live_var.get() == LIVE_FROM_START:
+            opts["live_from_start"] = True
+        if self.wait_var.get():
+            opts["wait_for_video"] = (15, 60)  # 每 15~60 秒檢查一次是否開播
+
+        ff = find_ffmpeg()
+        if ff:
+            opts["ffmpeg_location"] = ff
+        return opts
+
+    def pp_hook(self, d):
+        if d.get("status") == "started":
+            self.q.put(("status", f"後製中（{d.get('postprocessor')}）…"))
+
+    def run(self, url, opts, rid, flag):
+        def hook(d):
+            if flag.is_set():
+                raise StopRequested()
+            if rid != self.run_id:
+                return
+            tmp = d.get("tmpfilename")
+            if tmp:
+                self.part_files.add(tmp)
+            self.q.put(("progress", d))
+        opts["progress_hooks"] = [hook]
+        parts = self.part_files
+        stopped = False
+        result = ("done", rid)
+        from yt_dlp.postprocessor.common import PostProcessor
+        app = self
+
+        class InfoPP(PostProcessor):
+            """下載開始前取得影片資訊（是否直播、長度、開播時間）。"""
+            def run(self, info):
+                fmts = info.get("requested_formats") or [info]
+                app.q.put(("media", (rid, {
+                    "is_live": bool(info.get("is_live")),
+                    "from_start": bool(opts.get("live_from_start")),
+                    "duration": info.get("duration"),
+                    "start": info.get("release_timestamp") or info.get("timestamp"),
+                    "n_parts": len(fmts),
+                })))
+                return [], info
+
+        max_attempts = 5
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.add_post_processor(InfoPP(ydl), when="before_dl")
+                    ydl.download([url])
+                stopped = flag.is_set()
+                result = ("done", rid)
+                break
+            except StopRequested:
+                stopped = True
+                break
+            except Exception as e:  # yt_dlp.utils.DownloadError 等
+                if flag.is_set() or "StopRequested" in repr(e):
+                    stopped = True
+                    break
+                msg = str(e)
+                result = ("error", (rid, msg))
+                # 下載連結被伺服器拒絕／過期：重新跟網站要一組新連結再試（已下載的部分會保留）
+                retryable = any(k in msg for k in ("HTTP Error 5", "HTTP Error 403", "HTTP Error 404",
+                                                   "timed out", "Connection"))
+                if not retryable or attempt == max_attempts:
+                    break
+                wait = 5 * attempt   # 每次多等一點：5、10、15、20 秒
+                self.q.put(("log", f"↻ 連結被拒絕，{wait} 秒後重新取得連結（第 {attempt + 1}/{max_attempts} 次）…"))
+                for _ in range(wait * 10):
+                    if flag.is_set():
+                        break
+                    time.sleep(0.1)
+                if flag.is_set():
+                    stopped = True
+                    break
+        if stopped:
+            used_ffmpeg = bool(_ACTIVE["procs"]) and _ACTIVE["flag"] is flag
+            saved = self.salvage_parts(parts, opts.get("live_from_start"))
+            result = ("stopped", (rid, saved, used_ffmpeg))
+        self.q.put(result)
+
+    def stop(self):
+        self.stop_flag.set()
+        self.stop_btn["state"] = "disabled"
+        alive = [p for p in _ACTIVE["procs"] if p.poll() is None]
+        if alive:
+            # 「從現在開始錄」是由 ffmpeg 在錄：請它正常收尾，已錄的部分會存成影片
+            for p in alive:
+                quit_ffmpeg(p)
+            self.status_var.set("正在結束錄製並存檔…")
+            return
+        if not self.part_files:
+            # 還沒開始下載（例如在等待開播）：直接結束，背景執行緒之後會自行中止
+            self.run_id += 1
+            self.finish("■ 已取消")
+            return
+        self.status_var.set("正在停止…（直播可能要等幾秒）")
+
+    def salvage_parts(self, parts, live_from_start):
+        """「從頭錄」中途停止時，影像和聲音是分開的 .part：用 ffmpeg 合併成一個 MP4。"""
+        files = [p for p in parts if p.endswith(".part") and os.path.isfile(p) and os.path.getsize(p) > 0]
+        if not files:
+            return []
+        if not live_from_start:
+            self.q.put(("log", "未完成的 .part 檔已保留；之後用同一個網址再下載一次，會從中斷的地方接續。"))
+            return []
+        groups = {}
+        for f in files:
+            key = re.sub(r"\.f[\w-]+\.\w+\.part$", "", f)
+            if key == f:
+                key = os.path.splitext(f[:-5])[0]
+            groups.setdefault(key, []).append(f)
+
+        saved = []
+        ff = ffmpeg_exe()
+        for key, fs in groups.items():
+            out = key + ".mp4"
+            i = 1
+            while os.path.exists(out):
+                out = f"{key} ({i}).mp4"
+                i += 1
+            if ff:
+                self.q.put(("status", "正在合併已錄的影像和聲音…"))
+                cmd = [ff, "-y", "-loglevel", "error"]
+                for f in fs:
+                    cmd += ["-i", f]
+                for n in range(len(fs)):
+                    cmd += ["-map", str(n)]
+                cmd += ["-c", "copy", out]
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=_NO_WINDOW)
+                    if r.returncode == 0 and os.path.isfile(out):
+                        for f in fs:
+                            try:
+                                os.remove(f)
+                            except OSError:
+                                pass
+                        saved.append(out)
+                        continue
+                    self.q.put(("log", "⚠ 合併失敗：" + (r.stderr or "")[-300:]))
+                except Exception as e:
+                    self.q.put(("log", f"⚠ 合併失敗：{e}"))
+            elif len(fs) == 1:
+                try:
+                    os.replace(fs[0], out)
+                    saved.append(out)
+                except OSError:
+                    pass
+        return saved
+
+    # ---------- 主執行緒輪詢 ----------
+    def poll(self):
+        try:
+            while True:
+                kind, data = self.q.get_nowait()
+                if kind == "log":
+                    self.write_log(data)
+                elif kind == "install":
+                    ok, info = data
+                    self.prog.stop()
+                    self.prog.config(mode="determinate", value=0)
+                    if ok:
+                        self.write_log(f"✔ yt-dlp 安裝完成（版本 {info}），可以開始下載了")
+                        self.status_var.set("就緒")
+                        self.start_btn["state"] = "normal"
+                    else:
+                        self.write_log("✖ 自動安裝失敗：\n" + info.strip())
+                        self.status_var.set("安裝失敗，請看下方紀錄")
+                elif kind == "media":
+                    rid, m = data
+                    if rid == self.run_id:
+                        self.media = m
+                        self.rec_start = time.time()
+                elif kind == "preview":
+                    self.show_preview(*data)
+                elif kind == "status":
+                    self.status_var.set(data)
+                elif kind == "progress":
+                    self.show_progress(data)
+                elif kind == "done":
+                    if data == self.run_id:
+                        self.finish("✔ 完成！")
+                elif kind == "stopped":
+                    rid, saved, used_ffmpeg = data
+                    if rid != self.run_id:
+                        continue
+                    for f in saved:
+                        self.write_log(f"已保留錄到的部分：{f}")
+                    if used_ffmpeg or saved:
+                        self.finish("■ 已停止，錄到的部分已存成影片")
+                    else:
+                        self.finish("■ 已停止")
+                elif kind == "error":
+                    rid, msg = data
+                    if rid != self.run_id:
+                        continue
+                    self.write_log("✖ 失敗：" + msg)
+                    self.finish("✖ 下載失敗，請看下方紀錄")
+        except queue.Empty:
+            pass
+        self.update_ffmpeg_status()
+        self.root.after(150, self.poll)
+
+    # ---------- 時間／進度顯示 ----------
+    @staticmethod
+    def fmt_time(sec):
+        if sec is None or sec < 0:
+            return "—"
+        sec = int(sec)
+        h, rem = divmod(sec, 3600)
+        m, s_ = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{s_:02d}" if h else f"{m:02d}:{s_:02d}"
+
+    def set_metrics(self, *pairs):
+        for i, (t, v) in enumerate(self.metric_vars):
+            if i < len(pairs):
+                t.set(pairs[i][0])
+                v.set(pairs[i][1])
+            else:
+                t.set("")
+                v.set("")
+
+    def update_ffmpeg_status(self):
+        """直播（從現在開始錄）由 ffmpeg 錄，不會回報進度：每秒更新一次時間和檔案大小。"""
+        now = time.time()
+        if now - self.last_size_check < 1 or self.stop_flag.is_set():
+            return
+        self.last_size_check = now
+        if not any(p.poll() is None for p in _ACTIVE["procs"]):
+            return
+        src = self.recording_file()
+        try:
+            size = os.stat(src).st_size if src else 0
+        except OSError:
+            size = 0
+        start = self.media.get("start")
+        self.set_metrics(
+            ("直播已進行", self.fmt_time(now - start) if start else "—"),
+            ("已錄製", self.fmt_time(now - self.rec_start) if self.rec_start else "—"),
+            ("檔案大小", self.fmt_size(size)),
+        )
+        if str(self.prog["mode"]) != "indeterminate":
+            self.prog.config(mode="indeterminate")
+            self.prog.start(15)
+        self.status_var.set("● 錄製中…（按「停止」結束錄製並存檔）")
+
+    @staticmethod
+    def fmt_size(b):
+        if b >= 1024 ** 3:
+            return f"{b / 1024 ** 3:.2f} GB"
+        return f"{b / 1024 ** 2:.1f} MB"
+
+    def show_progress(self, d):
+        st = d.get("status")
+        if st != "downloading":
+            if st == "finished":
+                self.status_var.set("這一段下載完成，處理中…")
+            return
+        tmp = d.get("tmpfilename") or d.get("filename") or ""
+        if tmp and tmp not in self.part_order:
+            self.part_order.append(tmp)
+        idx = self.part_order.index(tmp) if tmp in self.part_order else 0
+        n = max(self.media.get("n_parts") or 1, idx + 1)
+        fi = d.get("info_dict") or {}
+        kind = "聲音" if fi.get("vcodec") == "none" else ("影像" if fi.get("acodec") == "none" else "影音")
+        part_s = f"（{idx + 1}/{n} {kind}）" if n > 1 else ""
+        speed = d.get("speed")
+        spd = f"{speed / 1024 / 1024:.2f} MB/s" if speed else ""
+        done = d.get("downloaded_bytes") or 0
+
+        if self.media.get("is_live"):
+            # 從頭錄：用已下載片段數表示追趕進度
+            fx, fn = d.get("fragment_index"), d.get("fragment_count")
+            start = self.media.get("start")
+            now = time.time()
+            self.set_metrics(
+                ("直播已進行", self.fmt_time(now - start) if start else "—"),
+                ("已錄製", self.fmt_time(now - self.rec_start) if self.rec_start else "—"),
+                ("已下載片段" if fx else "檔案大小", f"{fx}/{fn}" if fx and fn else (str(fx) if fx else self.fmt_size(done))),
+            )
+            if fx and fn:
+                self.prog.stop()
+                self.prog.config(mode="determinate", value=fx * 100 / fn)
+            elif str(self.prog["mode"]) != "indeterminate":
+                self.prog.config(mode="indeterminate")
+                self.prog.start(15)
+            self.status_var.set(f"● 錄製中{part_s}　{spd}（按「停止」結束錄製）")
+            return
+
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        if not total:
+            self.status_var.set(f"下載中{part_s} 已下載 {self.fmt_size(done)}  {spd}")
+            return
+        frac = min(done / total, 1.0)   # 影像、聲音各自涵蓋整部影片長度，所以用這一段的比例換算時間
+        self.prog.stop()
+        self.prog.config(mode="determinate", value=frac * 100)
+        dur = self.media.get("duration")
+        eta = d.get("eta")
+        self.set_metrics(
+            ("影片長度", self.fmt_time(dur) if dur else "—"),
+            ("已下載", (f"{self.fmt_time(dur * frac)}（{frac * 100:.0f}%）" if dur
+                       else f"{frac * 100:.0f}%")),
+            ("這一段剩餘" if n > 1 else "剩餘時間", f"約 {self.fmt_time(eta)}" if eta is not None else "—"),
+        )
+        self.status_var.set(f"下載中{part_s}　{spd}")
+
+    def finish(self, msg):
+        self.prog.stop()
+        self.prog.config(mode="determinate", value=100 if msg.startswith("✔") else 0)
+        self.status_var.set(msg)
+        self.write_log(msg)
+        self.start_btn["state"] = "normal"
+        self.stop_btn["state"] = "disabled"
+
+    def on_close(self):
+        if self.worker and self.worker.is_alive():
+            if not messagebox.askyesno(APP_NAME, "還在下載中，確定要關閉嗎？\n（直播錄影會先存檔再關閉）"):
+                return
+            self.stop_flag.set()
+            for p in _ACTIVE["procs"]:
+                if p.poll() is None:
+                    quit_ffmpeg(p)
+                    try:
+                        p.wait(timeout=15)
+                    except Exception:
+                        pass
+        self.root.destroy()
+
+
+def main():
+    root = tk.Tk()
+    try:
+        ttk.Style().theme_use("vista" if os.name == "nt" else "clam")
+    except tk.TclError:
+        pass
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

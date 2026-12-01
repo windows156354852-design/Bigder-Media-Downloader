@@ -1,0 +1,15 @@
+# 打包產物
+build/
+dist/
+*.spec
+*.exe
+
+# Python 暫存
+__pycache__/
+*.pyc
+
+# 下載的影片與暫存檔
+下載影片/
+*.part
+*.ytdl
+*.ts
