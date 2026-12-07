@@ -3,6 +3,7 @@
 # 觸發方式：
 #   1. 到 Actions → Build BigderMediaDL.exe → Run workflow（手動）
 #   2. 推送 v 開頭的 tag，例如 v1.0
+#   3. 主程式或這個打包流程有修改並推送到 main 時，自動重新打包（同版本號會覆蓋草稿裡的 exe）
 # 結果：exe 會上傳到「草稿」Release（只有你看得到），測試沒問題再按 Publish 公開
 name: Build BigderMediaDL.exe
 
@@ -10,6 +11,10 @@ on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths:
+      - yt_downloader.pyw
+      - .github/workflows/build.yml
 
 permissions:
   contents: write
