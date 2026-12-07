@@ -1,12 +1,13 @@
 # Bigder影音平台下載器
 
-下載 YouTube 等影音平台的影片，也可以錄直播。有視窗介面，made by Bigder。
+下載 YouTube、B站（bilibili）、X、Facebook、TikTok 等影音平台的影片，也可以錄直播。有視窗介面，made by Bigder。
 
 > 請只下載你有權利下載的內容（自己的影片、創用 CC、作者允許下載的影片）。YouTube 的服務條款原則上不允許下載別人的影片。
 
 ## 下載（最簡單）
 到 [Releases](../../releases) 下載 **BigderMediaDL.exe**，雙擊就能用。
-exe 裡已經包好 Python、yt-dlp 和 ffmpeg，**不用另外安裝任何東西**。
+exe 裡已經包好 Python 和 yt-dlp，**不用另外安裝 Python**。
+第一次開啟時會詢問是否下載 ffmpeg（影音處理工具，約 80MB，只需要下載一次，存在 `%LOCALAPPDATA%\BigderMediaDL\ffmpeg`）。
 
 - 第一次開啟如果出現「Windows 已保護您的電腦」，點「其他資訊」→「仍要執行」（程式沒有付費數位簽章，不是病毒）。
 - 單一 exe 每次開啟要先解壓縮內建檔案，啟動會慢幾秒。
@@ -21,6 +22,22 @@ exe 裡已經包好 Python、yt-dlp 和 ffmpeg，**不用另外安裝任何東�
   - **從現在開始錄**：錄到你按「停止」或直播結束為止。按停止後程式會正常收尾，把已錄的部分存成 MP4（要等幾秒）。
   - **等待開播**：預設不勾選。勾選後，網址是「即將直播」的話，程式每 15 到 60 秒檢查一次，開播後自動開始錄。
 
+## 🔑 登入資料（v1.1 新增）
+有些內容要登入才看得到或才有高畫質（例如 B站 1080p、X 需要登入的貼文、Facebook 私人／社團影片）。
+按主畫面的「🔑 登入資料」，每個平台各一欄：
+- **匯入 cookies.txt**：用 Chrome／Edge 的話，先用擴充功能「Get cookies.txt LOCALLY」在該網站匯出 cookies.txt，再匯入（視窗裡的「❓ 怎麼取得 cookies.txt」有步驟）
+- **從 Firefox 讀取**：用 Firefox 登入的話，按一下就好，下載時直接讀 Firefox 的登入狀態
+- 下載時依網址自動選用對應平台的登入資料；沒對應到的網站用「其他網站」那欄
+- 網站要求登入時，那一欄會標示「可能已過期」
+
+安全設計：
+- 程式**不會要你輸入密碼**
+- 匯入的登入資料用 Windows 內建的 DPAPI 加密，存在 `%APPDATA%\BigderMediaDL`，換電腦或換 Windows 帳號都解不開；不放在 exe 旁邊，分享程式資料夾時不會被帶走
+- 下載時只在記憶體中解密，不會寫回硬碟
+- cookies 等於「已登入的通行證」，不要傳給別人；不放心時到該網站「登出所有裝置」即可讓它失效
+
+> Chrome／Edge 從 127 版起把登入資料加密綁定在瀏覽器本身，其他程式讀不到，所以只能用匯出 cookies.txt 的方式。
+
 ## 畫面上的資訊
 - **直播**：直播已進行多久、已錄製多久、檔案大小
 - **一般影片**：進度條，加上影片長度、已下載到第幾分幾秒（百分比）、剩餘時間。高畫質影片的影像和聲音會分兩段下載，狀態列會標示「1/2 影像」「2/2 聲音」
@@ -34,11 +51,7 @@ exe 裡已經包好 Python、yt-dlp 和 ffmpeg，**不用另外安裝任何東�
 
 ## 用原始碼執行（給想自己改程式的人）
 1. 安裝 Python 3.10 以上（安裝時記得勾選 *Add to PATH*）
-2. 安裝 ffmpeg（合併高畫質影音、轉 MP3 都要用到）。開「命令提示字元」執行：
-   ```
-   winget install Gyan.FFmpeg
-   ```
-   也可以把 `ffmpeg.exe` 直接放進這個資料夾。
+2. ffmpeg：第一次開啟時程式會詢問是否自動下載；也可以自己安裝（`winget install Gyan.FFmpeg`）或把 `ffmpeg.exe` 放進這個資料夾。
 3. 雙擊 `run_gui.bat`（第一次會自動安裝 yt-dlp）
 
 ## 檔案說明
@@ -48,14 +61,15 @@ exe 裡已經包好 Python、yt-dlp 和 ffmpeg，**不用另外安裝任何東�
 | `run_gui.bat` | 開啟程式 |
 | `update_ytdlp.bat` | 下載突然失敗時執行，更新 yt-dlp |
 | `build_exe.bat` | 在自己電腦打包成 `BigderMediaDL.exe`（不含 ffmpeg） |
-| `.github/workflows/build.yml` | 在 GitHub 雲端自動打包成單一 exe（含 Python、yt-dlp、ffmpeg），推送 `v` 開頭的 tag 就會執行 |
+| `.github/workflows/build.yml` | 在 GitHub 雲端自動打包成單一 exe（含 Python、yt-dlp），主程式推送到 main 時自動執行 |
 | `下載影片\` | 預設下載資料夾（自動建立） |
 
 ## 常見問題
 - **原本可以下載，突然不行了**：YouTube 常常改版，執行 `update_ytdlp.bat` 通常就能解決。
-- **影片沒有聲音，或只有 360p**：沒裝 ffmpeg。
+- **影片沒有聲音**：還沒下載 ffmpeg，重新開啟程式會再詢問。
+- **B站只有 480p**：B站沒登入只給低畫質，請設定 🔑 登入資料。
 - **下載成功但打不開**：多半是影片是 AV1 或 HEVC 編碼，Windows 內建播放器不支援。勾選「相容性優先」重新下載，或改用 VLC／PotPlayer 播放。
-- **會員限定或年齡限制的影片**：目前不支援（需要登入 cookies）。
+- **會員限定、年齡限制、私人影片**：設定 🔑 登入資料後再試。
 
 ## 技術
 - 下載核心用 [yt-dlp](https://github.com/yt-dlp/yt-dlp)，介面用 tkinter

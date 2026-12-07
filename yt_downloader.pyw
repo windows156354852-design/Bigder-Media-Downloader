@@ -20,6 +20,9 @@ import subprocess
 import time
 import base64
 import tempfile
+import json
+import zipfile
+import urllib.request
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -29,7 +32,7 @@ except ImportError:
     yt_dlp = None
 
 APP_NAME = "Bigder影音平台下載器"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 
 FORMATS = {
     "影片 MP4（最佳畫質）": {
@@ -137,15 +140,270 @@ def app_dir():
 
 
 def find_ffmpeg():
-    """依序找：exe 內建的 ffmpeg → 程式資料夾裡的 ffmpeg.exe → 系統 PATH。"""
+    """依序找：exe 內建 → 程式資料夾 → 自動下載的位置 → 系統 PATH。"""
     name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
     # 打包成單一 exe 時，內建檔案會解壓到暫存資料夾 sys._MEIPASS
-    for d in (getattr(sys, "_MEIPASS", None), app_dir()):
+    for d in (getattr(sys, "_MEIPASS", None), app_dir(), ffmpeg_home()):
         if d and os.path.isfile(os.path.join(d, name)):
             return d
     if shutil.which("ffmpeg"):
         return None  # yt-dlp 自己會在 PATH 找到
     return False
+
+
+# =====================================================================
+# 資料存放位置：%APPDATA%\BigderMediaDL（登入資料）、%LOCALAPPDATA%\BigderMediaDL（ffmpeg）
+# 不放在 exe 旁邊：分享程式資料夾時不會連登入資料一起送出，也不會被 OneDrive 同步
+# =====================================================================
+def data_dir(local=False):
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA" if local else "APPDATA") or os.path.expanduser("~")
+    else:
+        home = os.path.expanduser("~")
+        base = os.path.join(home, ".local", "share") if local else os.path.join(home, ".config")
+    d = os.path.join(base, "BigderMediaDL")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------------------------------------------------------------------
+# 登入資料（cookies）
+#   - 每個平台一份，用 Windows 內建的 DPAPI 加密：只有「這台電腦的這個 Windows 帳號」解得開
+#   - 下載時依網址自動挑選對應平台；沒對應到的網站用「其他網站」
+#   - 程式從不要求、也不保存密碼
+# ---------------------------------------------------------------------
+PLATFORMS = [
+    # (代號, 顯示名稱, 說明, 對應的網域)
+    ("bilibili", "B站", "1080p 以上畫質", ["bilibili.com", "b23.tv", "bilibili.tv"]),
+    ("x", "X", "需登入的貼文、圖片", ["x.com", "twitter.com"]),
+    ("facebook", "Facebook", "私人、社團影片", ["facebook.com", "fb.watch", "fb.com"]),
+    ("tiktok", "TikTok", "私人、年齡限制", ["tiktok.com"]),
+    ("other", "其他網站", "YouTube 等，備用", []),
+]
+PLATFORM_NAME = {p[0]: p[1] for p in PLATFORMS}
+LOGIN_HINTS = ("login", "log in", "sign in", "cookies", "authentication", "logged-in",
+               "private", "members-only", "premium member", "age-restricted", "confirm your age",
+               "not a bot")
+
+
+def _dpapi(data, encrypt):
+    """Windows DPAPI 加解密（CryptProtectData / CryptUnprotectData）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    buf = ctypes.create_string_buffer(data, len(data))
+    inp = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = BLOB()
+    crypt = ctypes.windll.crypt32
+    fn = crypt.CryptProtectData if encrypt else crypt.CryptUnprotectData
+    ok = fn(ctypes.byref(inp), None, None, None, None, 0x01, ctypes.byref(out))  # 0x01 = 不跳出任何視窗
+    if not ok:
+        raise OSError("DPAPI 失敗（可能是在別台電腦或別的 Windows 帳號建立的）")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out.pbData)
+
+
+def protect(data):
+    return _dpapi(data, True) if os.name == "nt" else data
+
+
+def unprotect(data):
+    return _dpapi(data, False) if os.name == "nt" else data
+
+
+def platform_for_url(url):
+    from urllib.parse import urlparse
+    host = (urlparse(url if "://" in url else "https://" + url).hostname or "").lower()
+    for pid, _n, _d, domains in PLATFORMS:
+        if any(host == d or host.endswith("." + d) for d in domains):
+            return pid
+    return "other"
+
+
+def parse_cookies_txt(text):
+    """檢查是否為 Netscape cookies.txt 格式，回傳 [(網域, 名稱)]。"""
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            rows.append((parts[0].lstrip(".").lower(), parts[5]))
+    return rows
+
+
+class CookieStore:
+    def __init__(self):
+        self.dir = os.path.join(data_dir(), "cookies")
+        os.makedirs(self.dir, exist_ok=True)
+        self.cfg_path = os.path.join(data_dir(), "login.json")
+        try:
+            with open(self.cfg_path, encoding="utf-8") as f:
+                self.cfg = json.load(f)
+        except (OSError, ValueError):
+            self.cfg = {}
+
+    def save_cfg(self):
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            json.dump(self.cfg, f, ensure_ascii=False, indent=1)
+
+    def path(self, pid):
+        return os.path.join(self.dir, pid + ".dat")
+
+    def get(self, pid):
+        return self.cfg.get(pid)
+
+    def count(self):
+        return sum(1 for p in PLATFORMS if self.cfg.get(p[0]))
+
+    def import_file(self, pid, src):
+        """匯入 cookies.txt：檢查格式 → 加密存檔。回傳 (總筆數, 屬於這個平台的筆數)。"""
+        with open(src, "rb") as f:
+            raw = f.read()
+        text = raw.decode("utf-8", "replace")
+        rows = parse_cookies_txt(text)
+        if not rows:
+            raise ValueError("這不是 cookies.txt 格式（Netscape 格式）的檔案")
+        domains = dict((p[0], p[3]) for p in PLATFORMS).get(pid) or []
+        match = sum(1 for d, _ in rows if any(d == x or d.endswith("." + x) for x in domains))
+        if not text.lstrip().startswith("# "):
+            text = "# Netscape HTTP Cookie File\n" + text   # yt-dlp 需要這行標頭
+        with open(self.path(pid), "wb") as f:
+            f.write(protect(text.encode("utf-8")))
+        self.cfg[pid] = {"mode": "file", "date": time.strftime("%m/%d"), "expired": False}
+        self.save_cfg()
+        return len(rows), match
+
+    def use_firefox(self, pid):
+        if os.path.exists(self.path(pid)):
+            os.remove(self.path(pid))
+        self.cfg[pid] = {"mode": "firefox", "date": time.strftime("%m/%d"), "expired": False}
+        self.save_cfg()
+
+    def clear(self, pid):
+        if os.path.exists(self.path(pid)):
+            os.remove(self.path(pid))
+        self.cfg.pop(pid, None)
+        self.save_cfg()
+
+    def mark(self, pid, expired):
+        if pid in self.cfg and self.cfg[pid].get("expired") != expired:
+            self.cfg[pid]["expired"] = expired
+            self.save_cfg()
+
+    def choose(self, url):
+        """依網址挑登入資料：先找對應平台，沒有就用「其他網站」。"""
+        pid = platform_for_url(url)
+        if self.cfg.get(pid):
+            return pid
+        if self.cfg.get("other"):
+            return "other"
+        return None
+
+    def apply(self, pid, ydl, opts):
+        """把登入資料交給 yt-dlp。檔案只在記憶體裡解密，用完即刪暫存，不寫回硬碟。"""
+        info = self.cfg.get(pid) or {}
+        if info.get("mode") == "firefox":
+            return  # Firefox 模式在建立 YoutubeDL 前已寫進 opts
+        from yt_dlp.cookies import YoutubeDLCookieJar
+        with open(self.path(pid), "rb") as f:
+            text = unprotect(f.read())
+        fd, tmp = tempfile.mkstemp(suffix=".txt", dir=self.dir)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(text)
+            jar = YoutubeDLCookieJar()
+            jar.load(tmp)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        ydl.cookiejar = jar   # 直接放進記憶體，不設定 cookiefile，所以 yt-dlp 不會把它寫回硬碟
+
+
+def firefox_installed():
+    if os.name == "nt":
+        root = os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")
+    else:
+        root = os.path.join(os.path.expanduser("~"), ".mozilla", "firefox")
+    return os.path.isdir(root)
+
+
+COOKIE_HELP = """用 Chrome／Edge 取得 cookies.txt：
+
+1. 在瀏覽器安裝擴充功能「Get cookies.txt LOCALLY」
+   （請選名稱有 LOCALLY 的：只在你的電腦處理，不會上傳）
+2. 打開要下載的網站（例如 x.com），確認已經登入
+3. 點擴充功能圖示 → Export，存成 cookies.txt
+4. 回到這裡，在對應平台按「匯入 cookies.txt」
+5. 匯入後程式會問你要不要刪掉原本的檔案，建議刪掉
+
+用 Firefox：
+直接按「從 Firefox 讀取」，不用匯出。
+下載時會直接讀 Firefox 當下的登入狀態，比較不會過期。
+
+安全提醒：
+• cookies 等於「已登入的通行證」，不要傳給別人
+• 不放心時，到該網站「登出所有裝置」，舊的 cookies 就會全部失效
+• 程式不會要你輸入密碼"""
+
+
+# ---------------------------------------------------------------------
+# ffmpeg：exe 不再內建，第一次開啟時自動下載（約 80MB）到 %LOCALAPPDATA%\BigderMediaDL\ffmpeg
+# ---------------------------------------------------------------------
+FFMPEG_URL = ("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/"
+              "ffmpeg-master-latest-win64-lgpl-shared.zip")
+
+
+def ffmpeg_home():
+    return os.path.join(data_dir(local=True), "ffmpeg")
+
+
+def download_ffmpeg(progress=None, dest=None):
+    """下載並解壓 ffmpeg（只留 ffmpeg.exe、ffprobe.exe 和需要的 dll）。progress(已下載, 總大小)。"""
+    dest = dest or ffmpeg_home()
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp_zip = dest + ".download.zip"
+    req = urllib.request.Request(FFMPEG_URL, headers={"User-Agent": f"BigderMediaDL/{APP_VERSION}"})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp_zip, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while True:
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    staging = dest + ".new"
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    with zipfile.ZipFile(tmp_zip) as z:
+        for m in z.namelist():
+            name = os.path.basename(m)
+            if "/bin/" in m and name and name.lower() != "ffplay.exe":
+                with z.open(m) as src, open(os.path.join(staging, name), "wb") as out:
+                    shutil.copyfileobj(src, out)
+            elif name.upper() == "LICENSE.TXT":
+                with z.open(m) as src, open(os.path.join(staging, "FFMPEG_LICENSE.txt"), "wb") as out:
+                    shutil.copyfileobj(src, out)
+    os.remove(tmp_zip)
+    exe = os.path.join(staging, "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    if not os.path.isfile(exe):
+        raise OSError("下載的壓縮檔裡找不到 ffmpeg.exe")
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(staging, dest)
+    return dest
 
 
 class QueueLogger:
@@ -184,6 +442,9 @@ class App:
         self.media = {}          # 影片資訊：is_live / duration / start / n_parts
         self.rec_start = None    # 開始錄製的時間
         self.part_order = []     # 下載中各段（影像、聲音）的暫存檔順序
+        self.cookies = CookieStore()
+        self.cookie_win = None
+        self.ff_downloading = False
 
         pad = {"padx": 8, "pady": 4}
         frm = ttk.Frame(root, padding=10)
@@ -236,6 +497,9 @@ class App:
         self.stop_btn = ttk.Button(btns, text="停止", command=self.stop, state="disabled")
         self.stop_btn.pack(side="left", padx=8)
         ttk.Button(btns, text="開啟資料夾", command=self.open_dir).pack(side="left")
+        self.login_btn = ttk.Button(btns, command=self.open_login)
+        self.login_btn.pack(side="left", padx=8)
+        self.update_login_btn()
         self.preview_btn = ttk.Button(btns, text="▶ 顯示錄製畫面", command=self.toggle_preview)
         self.preview_btn.pack(side="right")
 
@@ -298,11 +562,144 @@ class App:
             install_ffmpeg_tracker()
         self.check_ffmpeg()
 
-    def check_ffmpeg(self):
-        if find_ffmpeg() is False:
-            self.write_log("⚠ 找不到 ffmpeg：高畫質影片無法合併影音、也不能轉 MP3。\n"
-                           "  安裝方式：在命令提示字元執行  winget install Gyan.FFmpeg\n"
-                           "  或把 ffmpeg.exe 放到本程式同一個資料夾。")
+    def check_ffmpeg(self, asking=True):
+        """沒有 ffmpeg 就問要不要自動下載。回傳 True 表示已經有 ffmpeg。"""
+        if find_ffmpeg() is not False:
+            return True
+        if self.ff_downloading:
+            return False
+        self.write_log("⚠ 還沒有 ffmpeg：高畫質影片需要它合併影音，轉 MP3、錄直播、預覽畫面也都要用到。")
+        if asking and messagebox.askyesno(
+                APP_NAME, "第一次使用需要下載 ffmpeg（影音處理工具，約 80MB，只要下載一次）。\n\n"
+                          "要現在下載嗎？"):
+            self.start_ffmpeg_download()
+        else:
+            self.write_log("  之後按「開始下載」時會再問一次；也可以把 ffmpeg.exe 放到本程式同一個資料夾。")
+        return False
+
+    def start_ffmpeg_download(self):
+        self.ff_downloading = True
+        self.start_btn["state"] = "disabled"
+        self.status_var.set("正在下載 ffmpeg…")
+        self.write_log("— 開始下載 ffmpeg（來源：github.com/BtbN/FFmpeg-Builds）")
+        self.prog.config(mode="determinate", value=0)
+
+        def worker():
+            last = [0]
+
+            def prog(done, total):
+                now = time.time()
+                if now - last[0] > 0.3:
+                    last[0] = now
+                    self.q.put(("ffprog", (done, total)))
+            try:
+                d = download_ffmpeg(prog)
+                self.q.put(("ffdone", (True, d)))
+            except Exception as e:
+                self.q.put(("ffdone", (False, str(e))))
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------- 登入資料 ----------
+    def update_login_btn(self):
+        n = self.cookies.count()
+        self.login_btn["text"] = f"🔑 登入資料（{n}）" if n else "🔑 登入資料"
+
+    def open_login(self):
+        if self.cookie_win and self.cookie_win.winfo_exists():
+            self.cookie_win.lift()
+            return
+        w = tk.Toplevel(self.root)
+        self.cookie_win = w
+        w.title("登入資料（cookies）")
+        w.transient(self.root)
+        w.resizable(False, False)
+        f = ttk.Frame(w, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="只用來下載「要登入才看得到」的內容。程式不會要你輸入密碼，"
+                          "資料加密後只存在這台電腦。", foreground="gray",
+                  wraplength=680).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+        self.login_rows = {}
+        for i, (pid, name, desc, _d) in enumerate(PLATFORMS, start=1):
+            ttk.Separator(f).grid(row=i * 2 - 1, column=0, columnspan=3, sticky="ew", pady=2)
+            left = ttk.Frame(f)
+            left.grid(row=i * 2, column=0, sticky="w", pady=4)
+            ttk.Label(left, text=name, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+            ttk.Label(left, text=desc, foreground="gray").pack(anchor="w")
+            st = ttk.Label(f, width=26)
+            st.grid(row=i * 2, column=1, sticky="w", padx=12)
+            bf = ttk.Frame(f)
+            bf.grid(row=i * 2, column=2, sticky="e")
+            ttk.Button(bf, text="匯入 cookies.txt", command=lambda p=pid: self.login_import(p)).pack(side="left")
+            ttk.Button(bf, text="從 Firefox 讀取", command=lambda p=pid: self.login_firefox(p)).pack(side="left", padx=4)
+            ttk.Button(bf, text="清除", width=5, command=lambda p=pid: self.login_clear(p)).pack(side="left")
+            self.login_rows[pid] = st
+        bottom = ttk.Frame(f)
+        bottom.grid(row=len(PLATFORMS) * 2 + 1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(bottom, text="❓ 怎麼取得 cookies.txt",
+                   command=lambda: messagebox.showinfo("怎麼取得 cookies.txt", COOKIE_HELP, parent=w)).pack(side="left")
+        ttk.Button(bottom, text="關閉", command=w.destroy).pack(side="right")
+        self.refresh_login()
+
+    def refresh_login(self):
+        for pid, st in getattr(self, "login_rows", {}).items():
+            info = self.cookies.get(pid)
+            try:
+                if not info:
+                    st.config(text="未設定", foreground="gray")
+                elif info.get("expired"):
+                    st.config(text="⚠ 可能已過期，請重新匯入", foreground="#b26a00")
+                elif info.get("mode") == "firefox":
+                    st.config(text="✔ 已設定・Firefox（下載時讀取）", foreground="#1a7f37")
+                else:
+                    st.config(text=f"✔ 已設定・cookies.txt（{info.get('date', '')} 匯入）", foreground="#1a7f37")
+            except tk.TclError:
+                pass
+        self.update_login_btn()
+
+    def login_import(self, pid):
+        w = self.cookie_win
+        src = filedialog.askopenfilename(parent=w, title=f"選擇 {PLATFORM_NAME[pid]} 的 cookies.txt",
+                                         filetypes=[("cookies.txt", "*.txt"), ("所有檔案", "*.*")])
+        if not src:
+            return
+        try:
+            total, match = self.cookies.import_file(pid, src)
+        except Exception as e:
+            messagebox.showerror("匯入失敗", str(e), parent=w)
+            return
+        msg = f"已加密儲存 {PLATFORM_NAME[pid]} 的登入資料（共 {total} 筆）。"
+        if pid != "other" and match == 0:
+            msg += (f"\n\n⚠ 這個檔案裡沒有 {PLATFORM_NAME[pid]} 網站的登入資料，"
+                    "可能匯出成別的網站了。請確認是在該網站頁面上匯出的。")
+        msg += "\n\n原本匯出的 cookies.txt 沒有加密，建議刪掉。要現在刪除嗎？"
+        if messagebox.askyesno("匯入完成", msg, parent=w):
+            try:
+                os.remove(src)
+            except OSError as e:
+                messagebox.showwarning("刪除失敗", f"請手動刪除：\n{src}\n\n{e}", parent=w)
+        self.write_log(f"🔑 已設定 {PLATFORM_NAME[pid]} 的登入資料（cookies.txt）")
+        self.refresh_login()
+
+    def login_firefox(self, pid):
+        w = self.cookie_win
+        if not firefox_installed():
+            messagebox.showwarning("找不到 Firefox", "這台電腦好像沒有安裝 Firefox（或還沒開過）。\n"
+                                   "用 Chrome／Edge 的話，請改用「匯入 cookies.txt」。", parent=w)
+            return
+        self.cookies.use_firefox(pid)
+        messagebox.showinfo("已設定", f"下載 {PLATFORM_NAME[pid]} 時會讀取 Firefox 的登入狀態。\n"
+                            "請確認已在 Firefox 登入該網站。", parent=w)
+        self.write_log(f"🔑 已設定 {PLATFORM_NAME[pid]} 的登入資料（Firefox）")
+        self.refresh_login()
+
+    def login_clear(self, pid):
+        if not self.cookies.get(pid):
+            return
+        if messagebox.askyesno("清除登入資料", f"要刪除 {PLATFORM_NAME[pid]} 的登入資料嗎？",
+                               parent=self.cookie_win):
+            self.cookies.clear(pid)
+            self.write_log(f"🔑 已清除 {PLATFORM_NAME[pid]} 的登入資料")
+            self.refresh_login()
 
     # ---------- 自動安裝 yt-dlp ----------
     def install_ytdlp(self):
@@ -484,6 +881,17 @@ class App:
         if not os.path.isdir(out_dir):
             messagebox.showwarning(APP_NAME, "儲存資料夾不存在")
             return
+        if self.ff_downloading:
+            messagebox.showinfo(APP_NAME, "ffmpeg 還在下載中，請等它完成。")
+            return
+        if find_ffmpeg() is False:
+            want_ff = messagebox.askyesno(
+                APP_NAME, "還沒有 ffmpeg，高畫質影片可能會沒有聲音，MP3 和直播錄影也無法使用。\n\n"
+                          "按「是」先下載 ffmpeg（約 80MB，完成後再按一次開始下載）；\n"
+                          "按「否」不管它，直接下載影片。")
+            if want_ff:
+                self.start_ffmpeg_download()
+                return
 
         self.stop_flag = threading.Event()  # 每次下載用新的旗標，避免舊執行緒干擾
         self.part_files = set()
@@ -503,7 +911,14 @@ class App:
         self.write_log(f"— 開始：{url}")
 
         opts = self.build_opts(out_dir)
-        self.worker = threading.Thread(target=self.run, args=(url, opts, self.run_id, self.stop_flag),
+        login = self.cookies.choose(url)
+        if login:
+            info = self.cookies.get(login)
+            how = "Firefox" if info.get("mode") == "firefox" else "cookies.txt"
+            self.write_log(f"🔑 使用登入資料：{PLATFORM_NAME[login]}（{how}）")
+            if info.get("mode") == "firefox":
+                opts["cookiesfrombrowser"] = ("firefox",)
+        self.worker = threading.Thread(target=self.run, args=(url, opts, self.run_id, self.stop_flag, login),
                                        daemon=True)
         self.worker.start()
 
@@ -540,7 +955,7 @@ class App:
         if d.get("status") == "started":
             self.q.put(("status", f"後製中（{d.get('postprocessor')}）…"))
 
-    def run(self, url, opts, rid, flag):
+    def run(self, url, opts, rid, flag, login=None):
         def hook(d):
             if flag.is_set():
                 raise StopRequested()
@@ -574,10 +989,14 @@ class App:
         for attempt in range(1, max_attempts + 1):
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
+                    if login:
+                        self.cookies.apply(login, ydl, opts)
                     ydl.add_post_processor(InfoPP(ydl), when="before_dl")
                     ydl.download([url])
                 stopped = flag.is_set()
                 result = ("done", rid)
+                if login:
+                    self.cookies.mark(login, False)
                 break
             except StopRequested:
                 stopped = True
@@ -588,6 +1007,9 @@ class App:
                     break
                 msg = str(e)
                 result = ("error", (rid, msg))
+                if any(k in msg.lower() for k in LOGIN_HINTS):
+                    self.q.put(("needlogin", (login, platform_for_url(url))))
+                    break
                 # 下載連結被伺服器拒絕／過期：重新跟網站要一組新連結再試（已下載的部分會保留）
                 retryable = any(k in msg for k in ("HTTP Error 5", "HTTP Error 403", "HTTP Error 404",
                                                    "timed out", "Connection"))
@@ -695,6 +1117,36 @@ class App:
                     else:
                         self.write_log("✖ 自動安裝失敗：\n" + info.strip())
                         self.status_var.set("安裝失敗，請看下方紀錄")
+                elif kind == "ffprog":
+                    done, total = data
+                    if total:
+                        self.prog["value"] = done * 100 / total
+                        self.status_var.set(f"正在下載 ffmpeg… {done / 1048576:.0f} / {total / 1048576:.0f} MB")
+                    else:
+                        self.status_var.set(f"正在下載 ffmpeg… {done / 1048576:.0f} MB")
+                elif kind == "ffdone":
+                    ok, info = data
+                    self.ff_downloading = False
+                    self.start_btn["state"] = "normal"
+                    if ok:
+                        self.prog["value"] = 100
+                        self.write_log(f"✔ ffmpeg 下載完成，存放在：{info}")
+                        self.status_var.set("ffmpeg 已就緒，可以開始下載了")
+                    else:
+                        self.prog["value"] = 0
+                        self.write_log("✖ ffmpeg 下載失敗：" + info + "\n"
+                                       "  可以稍後重新開啟程式再試，或手動把 ffmpeg.exe 放到本程式同一個資料夾。")
+                        self.status_var.set("ffmpeg 下載失敗，請看下方紀錄")
+                elif kind == "needlogin":
+                    login, pid = data
+                    if login:
+                        self.cookies.mark(login, True)
+                        self.refresh_login()
+                        self.write_log(f"🔑 網站要求登入：{PLATFORM_NAME[login]} 的登入資料可能已過期，"
+                                       "請到「🔑 登入資料」重新匯入。")
+                    else:
+                        self.write_log(f"🔑 這個內容可能要登入才能下載：請到「🔑 登入資料」設定"
+                                       f"「{PLATFORM_NAME[pid]}」，再試一次。")
                 elif kind == "media":
                     rid, m = data
                     if rid == self.run_id:
@@ -856,14 +1308,42 @@ class App:
         self.root.destroy()
 
 
-def selftest(path):
-    """給自動打包流程檢查用：確認 exe 裡的 yt-dlp 和 ffmpeg 都能用，結果寫到檔案。"""
+def selftest(path, get_ffmpeg=False):
+    """給自動打包流程檢查用：確認 exe 裡各項功能都能用，結果寫到檔案。"""
     lines = [f"app={APP_NAME} {APP_VERSION}"]
     try:
         import yt_dlp as y
         lines.append(f"yt_dlp={y.version.__version__}")
     except Exception as e:
         lines.append(f"yt_dlp=ERROR {e}")
+    # 登入資料：加密 → 解密 → 交給 yt-dlp
+    try:
+        secret = "Bigder 測試 cookies".encode("utf-8")
+        enc = protect(secret)
+        assert unprotect(enc) == secret and (os.name != "nt" or enc != secret)
+        lines.append("dpapi=OK")
+        store = CookieStore()
+        src = os.path.join(tempfile.gettempdir(), "bigder_selftest_cookies.txt")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write("# Netscape HTTP Cookie File\n"
+                    ".x.com\tTRUE\t/\tTRUE\t2000000000\tauth_token\tselftest\n")
+        total, match = store.import_file("x", src)
+        os.remove(src)
+        assert (total, match) == (1, 1) and store.choose("https://x.com/a/status/1") == "x"
+        with y.YoutubeDL({"quiet": True}) as ydl:
+            store.apply("x", ydl, {})
+            names = [c.name for c in ydl.cookiejar]
+        assert names == ["auth_token"]
+        store.clear("x")
+        lines.append("cookies=OK")
+    except Exception as e:
+        lines.append(f"cookies=ERROR {e!r}")
+    if get_ffmpeg:
+        try:
+            download_ffmpeg()
+            lines.append("ffmpeg_download=OK")
+        except Exception as e:
+            lines.append(f"ffmpeg_download=ERROR {e}")
     ff = ffmpeg_exe()
     lines.append(f"ffmpeg_path={ff}")
     try:
@@ -879,7 +1359,7 @@ def selftest(path):
 
 def main():
     if "--selftest" in sys.argv:
-        selftest(sys.argv[sys.argv.index("--selftest") + 1])
+        selftest(sys.argv[sys.argv.index("--selftest") + 1], "--download-ffmpeg" in sys.argv)
         return
     root = tk.Tk()
     try:

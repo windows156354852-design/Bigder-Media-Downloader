@@ -13,3 +13,8 @@ __pycache__/
 *.part
 *.ytdl
 *.ts
+
+# 登入資料（絕對不要上傳）
+cookies*.txt
+*.dat
+login.json
