@@ -4,6 +4,14 @@
 
 > 請只下載你有權利下載的內容（自己的影片、創用 CC、作者允許下載的影片）。YouTube 的服務條款原則上不允許下載別人的影片。
 
+## 下載（最簡單）
+到 [Releases](../../releases) 下載 **BigderMediaDL.exe**，雙擊就能用。
+exe 裡已經包好 Python、yt-dlp 和 ffmpeg，**不用另外安裝任何東西**。
+
+- 第一次開啟如果出現「Windows 已保護您的電腦」，點「其他資訊」→「仍要執行」（程式沒有付費數位簽章，不是病毒）。
+- 單一 exe 每次開啟要先解壓縮內建檔案，啟動會慢幾秒。
+- 網站改版導致下載失敗時，要等新版 exe（yt-dlp 已包在裡面，無法單獨更新）。
+
 ## 功能
 - 影片 MP4：最佳畫質、最高 1080p、最高 720p
 - 只要音訊：MP3（192kbps）
@@ -24,7 +32,7 @@
 - 想改回預設資料夾：按「預設」
 - 按「開啟資料夾」可以直接打開目前的儲存位置
 
-## 第一次使用
+## 用原始碼執行（給想自己改程式的人）
 1. 安裝 Python 3.10 以上（安裝時記得勾選 *Add to PATH*）
 2. 安裝 ffmpeg（合併高畫質影音、轉 MP3 都要用到）。開「命令提示字元」執行：
    ```
@@ -39,7 +47,8 @@
 | `yt_downloader.pyw` | 主程式 |
 | `run_gui.bat` | 開啟程式 |
 | `update_ytdlp.bat` | 下載突然失敗時執行，更新 yt-dlp |
-| `build_exe.bat` | 打包成 `BigderMediaDL.exe`，可以給別人用 |
+| `build_exe.bat` | 在自己電腦打包成 `BigderMediaDL.exe`（不含 ffmpeg） |
+| `.github/workflows/build.yml` | 在 GitHub 雲端自動打包成單一 exe（含 Python、yt-dlp、ffmpeg），推送 `v` 開頭的 tag 就會執行 |
 | `下載影片\` | 預設下載資料夾（自動建立） |
 
 ## 常見問題

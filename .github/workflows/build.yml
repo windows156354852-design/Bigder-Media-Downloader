@@ -1,0 +1,117 @@
+# 自動打包 BigderMediaDL.exe（在 GitHub 的 Windows 電腦上執行）
+# 單一 exe 內含：Python、yt-dlp、ffmpeg、ffprobe，使用者不用另外安裝任何東西
+# 觸發方式：
+#   1. 到 Actions → Build BigderMediaDL.exe → Run workflow（手動）
+#   2. 推送 v 開頭的 tag，例如 v1.0
+# 結果：exe 會上傳到「草稿」Release（只有你看得到），測試沒問題再按 Publish 公開
+name: Build BigderMediaDL.exe
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安裝套件
+        run: python -m pip install --upgrade pip yt-dlp pyinstaller
+
+      - name: 下載 ffmpeg（LGPL 版）
+        shell: pwsh
+        run: |
+          # BtbN 每日自動編譯的 Windows 版 ffmpeg；用 LGPL 版，授權較寬鬆，仍含 MP3 編碼器
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+          Invoke-WebRequest $url -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
+          $bin = Get-ChildItem ffmpeg_tmp -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force ffbin | Out-Null
+          Copy-Item $bin.FullName ffbin\ffmpeg.exe
+          Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") ffbin\ffprobe.exe
+          $lic = Get-ChildItem ffmpeg_tmp -Recurse -Filter LICENSE.txt | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName ffbin\FFMPEG_LICENSE.txt }
+          .\ffbin\ffmpeg.exe -hide_banner -version | Select-Object -First 1
+
+      - name: 讀取版本號
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path yt_downloader.pyw -Pattern '^APP_VERSION = "(.+)"').Matches[0].Groups[1].Value
+          "version=v$v" >> $env:GITHUB_OUTPUT
+          Write-Host "版本：v$v"
+
+      - name: 打包成單一 exe
+        run: >
+          python -m PyInstaller --noconfirm --onefile --windowed --name BigderMediaDL
+          --collect-all yt_dlp
+          --add-binary "ffbin/ffmpeg.exe;."
+          --add-binary "ffbin/ffprobe.exe;."
+          yt_downloader.pyw
+
+      - name: 自我檢查（yt-dlp、ffmpeg、MP3 都要能用）
+        shell: pwsh
+        run: |
+          if (!(Test-Path dist\BigderMediaDL.exe)) { throw "打包失敗，找不到 dist\BigderMediaDL.exe" }
+          Get-Item dist\BigderMediaDL.exe | Select-Object Name, Length
+          $p = Start-Process dist\BigderMediaDL.exe -ArgumentList "--selftest", "$PWD\selftest.txt" -Wait -PassThru
+          $r = Get-Content selftest.txt -Raw
+          Write-Host $r
+          if ($r -notmatch "yt_dlp=\d") { throw "exe 裡的 yt-dlp 不能用" }
+          if ($r -notmatch "ffmpeg=OK") { throw "exe 裡的 ffmpeg 不能用" }
+          if ($r -notmatch "ffmpeg_path=.*_MEI") { throw "用到的不是 exe 內建的 ffmpeg" }
+          if ($r -notmatch "mp3=OK") { throw "ffmpeg 缺少 MP3 編碼器" }
+
+      - name: 上傳成 Actions 產物（備份）
+        uses: actions/upload-artifact@v4
+        with:
+          name: BigderMediaDL-${{ steps.ver.outputs.version }}
+          path: |
+            dist/BigderMediaDL.exe
+            ffbin/FFMPEG_LICENSE.txt
+
+      - name: 放到草稿 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $notes = @"
+          ## Bigder影音平台下載器 $env:VER
+
+          下載影片、錄製直播，有視窗介面。
+
+          ### 使用方式
+          1. 下載 **BigderMediaDL.exe**，放在自己的資料夾
+          2. 雙擊開啟即可，**不用另外安裝 Python 或 ffmpeg**（都已經包在 exe 裡）
+          3. 下載的影片預設存在 exe 旁邊的「下載影片」資料夾
+
+          > 第一次開啟如果出現「Windows 已保護您的電腦」，點「其他資訊」→「仍要執行」。這是因為程式沒有付費的數位簽章，不是病毒；原始碼都公開在本 repo。
+          > 單一 exe 每次開啟要先解壓縮內建檔案，啟動會比較慢（約數秒）。
+
+          ### 內含的開源元件
+          - [yt-dlp](https://github.com/yt-dlp/yt-dlp)（Unlicense）
+          - [FFmpeg](https://ffmpeg.org)（LGPL v2.1 以上，Windows 版由 [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) 編譯，授權全文見 FFMPEG_LICENSE.txt）
+
+          詳細說明請看 [README](https://github.com/$env:GITHUB_REPOSITORY#readme)。
+          "@
+          $notes | Out-File -Encoding utf8 notes.md
+          $files = @("dist\BigderMediaDL.exe")
+          if (Test-Path ffbin\FFMPEG_LICENSE.txt) { $files += "ffbin\FFMPEG_LICENSE.txt" }
+          gh release view $env:VER 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:VER @files --clobber
+          } else {
+            gh release create $env:VER @files --draft --target $env:GITHUB_SHA --title "Bigder影音平台下載器 $env:VER" --notes-file notes.md
+          }
+          if ($LASTEXITCODE -ne 0) { throw "上傳 Release 失敗" }

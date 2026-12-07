@@ -29,6 +29,7 @@ except ImportError:
     yt_dlp = None
 
 APP_NAME = "Bigder影音平台下載器"
+APP_VERSION = "1.0"
 
 FORMATS = {
     "影片 MP4（最佳畫質）": {
@@ -136,10 +137,12 @@ def app_dir():
 
 
 def find_ffmpeg():
-    """先找程式資料夾裡的 ffmpeg.exe，再找系統 PATH。"""
-    local = os.path.join(app_dir(), "ffmpeg.exe" if os.name == "nt" else "ffmpeg")
-    if os.path.isfile(local):
-        return app_dir()
+    """依序找：exe 內建的 ffmpeg → 程式資料夾裡的 ffmpeg.exe → 系統 PATH。"""
+    name = "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    # 打包成單一 exe 時，內建檔案會解壓到暫存資料夾 sys._MEIPASS
+    for d in (getattr(sys, "_MEIPASS", None), app_dir()):
+        if d and os.path.isfile(os.path.join(d, name)):
+            return d
     if shutil.which("ffmpeg"):
         return None  # yt-dlp 自己會在 PATH 找到
     return False
@@ -167,7 +170,7 @@ class QueueLogger:
 class App:
     def __init__(self, root):
         self.root = root
-        root.title(APP_NAME)
+        root.title(f"{APP_NAME} {APP_VERSION}")
         root.geometry("680x520")
         root.minsize(560, 440)
 
@@ -853,7 +856,31 @@ class App:
         self.root.destroy()
 
 
+def selftest(path):
+    """給自動打包流程檢查用：確認 exe 裡的 yt-dlp 和 ffmpeg 都能用，結果寫到檔案。"""
+    lines = [f"app={APP_NAME} {APP_VERSION}"]
+    try:
+        import yt_dlp as y
+        lines.append(f"yt_dlp={y.version.__version__}")
+    except Exception as e:
+        lines.append(f"yt_dlp=ERROR {e}")
+    ff = ffmpeg_exe()
+    lines.append(f"ffmpeg_path={ff}")
+    try:
+        out = subprocess.run([ff, "-hide_banner", "-encoders"], capture_output=True, text=True,
+                             creationflags=_NO_WINDOW, timeout=60).stdout
+        lines.append("ffmpeg=OK")
+        lines.append("mp3=" + ("OK" if "libmp3lame" in out else "MISSING"))
+    except Exception as e:
+        lines.append(f"ffmpeg=ERROR {e}")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def main():
+    if "--selftest" in sys.argv:
+        selftest(sys.argv[sys.argv.index("--selftest") + 1])
+        return
     root = tk.Tk()
     try:
         ttk.Style().theme_use("vista" if os.name == "nt" else "clam")
